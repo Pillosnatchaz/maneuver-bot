@@ -1,207 +1,305 @@
+require('dotenv').config();
 const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder } = require('discord.js');
+const http = require('http');
 
-// IMPORTANTE: Replace with the exact battleType, e.g., 99 for Maneuvers, 1 for Random Battles
-const ALLOWED_BATTLE_TYPE = 20; 
+// ⚠️ IMPORTANT: Replace with the exact battleType ID for Maneuvers
+const ALLOWED_BATTLE_TYPE = 20;
 
-// 1. Initialize Bot Intents
-const client = new Client({
-    intents: [
-        GatewayIntentBits.Guilds,
-        GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.MessageContent, 
-    ]
-});
-
-// A helper function to deeply search the complex WoT JSON structure
-function findKey(obj, key) {
-    if (typeof obj !== 'object' || obj === null) return undefined;
-    if (key in obj) return obj[key];
-    for (const k in obj) {
-        const res = findKey(obj[k], key);
-        if (res !== undefined) return res;
+class ReplayAnalyzer {
+    // A helper function to deeply search the complex WoT JSON structure
+    static findKey(obj, key) {
+        if (typeof obj !== 'object' || obj === null) return undefined;
+        if (key in obj) return obj[key];
+        for (const k in obj) {
+            const res = this.findKey(obj[k], key);
+            if (res !== undefined) return res;
+        }
+        return undefined;
     }
-    return undefined;
+
+    static findAllClans(obj, clans = new Set()) {
+        if (typeof obj !== 'object' || obj === null) return clans;
+        if (obj.clanAbbrev && typeof obj.clanAbbrev === 'string') {
+            clans.add(obj.clanAbbrev);
+        }
+        for (const k in obj) {
+            this.findAllClans(obj[k], clans);
+        }
+        return clans;
+    }
+
+    static async parseReplay(url) {
+        try {
+            const response = await fetch(url);
+            const arrayBuffer = await response.arrayBuffer();
+            const dataView = new DataView(arrayBuffer);
+            const blockCount = dataView.getUint32(4, true);
+
+            let offset = 8;
+            let blocks = [];
+            for (let i = 0; i < blockCount; i++) {
+                if (offset + 4 > arrayBuffer.byteLength) break;
+                const blockSize = dataView.getUint32(offset, true);
+                offset += 4;
+                const blockBuffer = arrayBuffer.slice(offset, offset + blockSize);
+                const blockText = Buffer.from(blockBuffer).toString('utf8');
+                try {
+                    blocks.push(JSON.parse(blockText));
+                } catch (e) {}
+                offset += blockSize;
+            }
+            return blocks;
+        } catch (error) {
+            console.error("File fetch/parse error:", error);
+            throw error;
+        }
+    }
+
+    // static extractBattleData(blocks) {
+    //     // Let findKey automatically search the entire parsed replay
+    //     const battleType = this.findKey(blocks, 'battleType');
+    //     const playerName = this.findKey(blocks, 'playerName');
+    //     const vehicles = this.findKey(blocks, 'vehicles');
+    //     const winnerTeam = this.findKey(blocks, 'winnerTeam');
+    //     const duration = this.findKey(blocks, 'duration');
+    //     const mapName = this.findKey(blocks, 'mapDisplayName') || this.findKey(blocks, 'mapName') || 'Unknown Map';
+
+    //     let uploaderTeam = null;
+    //     let enemyClan = 'Unknown';
+
+    //     if (vehicles && playerName) {
+    //         // 1. Find uploader's team
+    //         for (const vId in vehicles) {
+    //             if (vehicles[vId].name === playerName) {
+    //                 uploaderTeam = vehicles[vId].team;
+    //                 break;
+    //             }
+    //         }
+
+    //         // 2. Find enemy clan
+    //         if (uploaderTeam !== null) {
+    //             for (const vId in vehicles) {
+    //                 const v = vehicles[vId];
+    //                 // Look for a player NOT on our team, ignoring neutral (0)
+    //                 if (v.team && v.team !== uploaderTeam && v.team !== 0) {
+    //                     const clan = v.clanAbbrev || this.findKey(v, 'clanAbbrev');
+    //                     if (clan) {
+    //                         enemyClan = clan;
+    //                         break; // Stop looking once we find the enemy tag
+    //                     }
+    //                 }
+    //             }
+    //         }
+    //     }
+
+    //     // 3. Calculate Match Result
+    //     let result = 'DRAW';
+    //     if (winnerTeam !== undefined && uploaderTeam !== null) {
+    //         if (winnerTeam === uploaderTeam) {
+    //             result = 'WIN';
+    //         } else if (winnerTeam !== 0) {
+    //             result = 'LOSE';
+    //         }
+    //     }
+
+    //     return {
+    //         battleType,
+    //         result,
+    //         duration,
+    //         mapName,
+    //         enemyClan,
+    //         isValidType: battleType === ALLOWED_BATTLE_TYPE
+    //     };
+    // }
+
+    static extractBattleData(blocks) {
+        const battleType = this.findKey(blocks, 'battleType');
+        const playerName = this.findKey(blocks, 'playerName');
+        const playerID = this.findKey(blocks, 'playerID');
+        const winnerTeam = this.findKey(blocks, 'winnerTeam');
+        const duration = this.findKey(blocks, 'duration');
+        const mapName = this.findKey(blocks, 'mapDisplayName') || this.findKey(blocks, 'mapName') || 'Unknown Map';
+
+        let uploaderClan = null;
+        let enemyClan = 'Unknown';
+        let uploaderTeam = null;
+
+        // 1. Get Uploader's Clan
+        const roster = this.findKey(blocks, 'vehicles');
+        if (roster && playerName) {
+            for (const vId in roster) {
+                if (roster[vId].name === playerName) {
+                    uploaderClan = roster[vId].clanAbbrev;
+                    break;
+                }
+            }
+        }
+
+        // 2. Vacuum up all clans to find the Enemy
+        const allClans = this.findAllClans(blocks);
+        allClans.delete(uploaderClan); // Remove our clan
+        allClans.delete("");           // Remove empty strings
+        allClans.delete(null);
+        allClans.delete(undefined);
+
+        // Whatever is left in the Set is the enemy clan(s)
+        if (allClans.size > 0) {
+            enemyClan = Array.from(allClans)[0]; 
+        }
+
+        // 3. Find Team Number
+        if (playerID) {
+            const pData = this.findKey(blocks, String(playerID));
+            if (pData && pData.team) uploaderTeam = pData.team;
+        }
+
+        // 4. Calculate Match Result (Working perfectly based on logs!)
+        let result = 'DRAW';
+        if (winnerTeam !== undefined && uploaderTeam !== null) {
+            if (winnerTeam === uploaderTeam) {
+                result = 'WIN';
+            } else if (winnerTeam !== 0) {
+                result = 'LOSE';
+            }
+        } else if (winnerTeam === undefined || uploaderTeam === null) {
+            result = 'INCOMPLETE';
+        }
+
+        return {
+            battleType,
+            result,
+            duration,
+            mapName,
+            enemyClan: enemyClan,
+            isValidType: battleType === ALLOWED_BATTLE_TYPE
+        };
+    }
 }
 
-// 2. Register Slash Command and Start Bot
-client.once(Events.ClientReady, async (readyClient) => {
-    console.log(`Ready! Logged in as ${readyClient.user.tag}`);
-
-    // Define the /create command
-    const commands = [
-        new SlashCommandBuilder()
-            .setName('create')
-            .setDescription('Create a team session to calculate winrate and avg time')
-            .addStringOption(option =>
-                option.setName('team-name')
-                    .setDescription('The name of your team')
-                    .setRequired(true)
-            )
-    ].map(command => command.toJSON());
-
-    // Register the command globally
-    const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
-    try {
-        console.log('Registering /create slash command...');
-        await rest.put(
-            Routes.applicationCommands(readyClient.user.id),
-            { body: commands },
-        );
-        console.log('Command registered successfully!');
-    } catch (error) {
-        console.error('Failed to register commands:', error);
-    }
-});
-
-// 3. Handle the /create command and file collection
-client.on(Events.InteractionCreate, async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-
-    if (interaction.commandName === 'create') {
-        const teamName = interaction.options.getString('team-name');
-
-        await interaction.reply({ 
-            content: `**Team - ${teamName}** session started!\n📥 Please upload your \`.wotreplay\` files in this channel.\n✏️ Type \`done\` when you are finished.` 
+class WoTBot {
+    constructor() {
+        this.client = new Client({
+            intents: [
+                GatewayIntentBits.Guilds,
+                GatewayIntentBits.GuildMessages,
+                GatewayIntentBits.MessageContent,
+            ]
         });
 
-        // Create a message collector that listens to the user for 10 minutes
+        this.setupEvents();
+    }
+
+    setupEvents() {
+        this.client.once(Events.ClientReady, (readyClient) => {
+            console.log(`Ready! Logged in as ${readyClient.user.tag}`);
+            this.registerCommands(readyClient.user.id);
+        });
+
+        this.client.on(Events.InteractionCreate, (interaction) => this.handleInteraction(interaction));
+    }
+
+    async registerCommands(clientId) {
+        const commands = [
+            new SlashCommandBuilder()
+                .setName('create')
+                .setDescription('Create a team session to calculate winrate and avg time')
+                .addSubcommand(sub =>
+                    sub.setName('maneuver-team')
+                        .setDescription('Summary report for maneuvers')
+                        .addStringOption(opt => opt.setName('team-name').setDescription('The name of your team').setRequired(true))
+                )
+                .addSubcommand(sub =>
+                    sub.setName('maneuver-team-detailed')
+                        .setDescription('Detailed report for maneuvers including match list')
+                        .addStringOption(opt => opt.setName('team-name').setDescription('The name of your team').setRequired(true))
+                )
+        ].map(command => command.toJSON());
+
+        const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+        try {
+            console.log('Registering slash commands...');
+            await rest.put(Routes.applicationCommands(clientId), { body: commands });
+            console.log('Commands registered successfully!');
+        } catch (error) {
+            console.error('Failed to register commands:', error);
+        }
+    }
+
+    async handleInteraction(interaction) {
+        if (!interaction.isChatInputCommand()) return;
+
+        if (interaction.commandName === 'create') {
+            const subcommand = interaction.options.getSubcommand();
+            const teamName = interaction.options.getString('team-name');
+            const isDetailed = subcommand === 'maneuver-team-detailed';
+
+            await interaction.reply({
+                content: `**Team - ${teamName}** session started!\n📥 Please upload your \`.wotreplay\` files in this channel.\n✏️ Type \`done\` when you are finished.`
+            });
+
+            this.startCollector(interaction, teamName, isDetailed);
+        }
+    }
+
+    startCollector(interaction, teamName, isDetailed) {
         const filter = m => m.author.id === interaction.user.id;
         const collector = interaction.channel.createMessageCollector({ filter, time: 10 * 60 * 1000 });
 
-        let replaysData = [];
+        let sessionResults = [];
 
-      collector.on('collect', async (message) => {
-          // 1. If user types 'done', delete the 'done' message and stop
-          if (message.content.toLowerCase() === 'done') {
-              await message.delete().catch(() => {}); // Silently delete
-              collector.stop('user_finished');
-              return;
-          }
-
-          // 2. Process attachments if they exist
-          if (message.attachments.size > 0) {
-              let validFilesFound = false; // Track if we found .wotreplays
-
-              for (const [id, attachment] of message.attachments) {
-                  if (attachment.name.endsWith('.wotreplay')) {
-                      validFilesFound = true;
-                      try {
-                          const response = await fetch(attachment.url);
-                          const arrayBuffer = await response.arrayBuffer();
-
-                          const dataView = new DataView(arrayBuffer);
-                          const blockCount = dataView.getUint32(4, true);
-
-                          let offset = 8;
-                          let blocks = [];
-                          for(let i = 0; i < blockCount; i++) {
-                              if (offset + 4 > arrayBuffer.byteLength) break;
-                              const blockSize = dataView.getUint32(offset, true);
-                              offset += 4;
-                              const blockBuffer = arrayBuffer.slice(offset, offset + blockSize);
-                              const blockText = Buffer.from(blockBuffer).toString('utf8');
-                              try { blocks.push(JSON.parse(blockText)); } catch(e) {}
-                              offset += blockSize;
-                          }
-
-                          replaysData.push(blocks);
-
-                      } catch (error) {
-                          console.error("File parse error:", error);
-                          const errorMsg = await message.channel.send(`<@${message.author.id}>, there was an error reading a file!`);
-                          setTimeout(() => errorMsg.delete().catch(() => {}), 5000);
-                      }
-                  }
-              }
-
-              // Delete the message ONLY AFTER all files are safely downloaded
-              if (validFilesFound) {
-                  await message.delete().catch(err => {
-                      console.error("Could not delete message:", err);
-                  });
-
-                // Send a temporary progress update ---
-                const progressMsg = await message.channel.send(`*🇰🇵 Received ${message.attachments.size} files... (Total so far:     ${replaysData.length})*`);
-
-                // Delete the progress message after 10 seconds to keep chat clean
-                setTimeout(() => progressMsg.delete().catch(() => {}), 10000);
-              }
-          }
-      });
-
-        collector.on('end', async (collected, reason) => {
-          
-            await interaction.deleteReply().catch(err => {
-                console.error("Could not delete initial reply:", err);
-            });
-          
-            if (replaysData.length === 0) {
-                return interaction.followUp("Session ended. No valid `.wotreplay` files were processed.");
+        collector.on('collect', async (message) => {
+            if (message.content.toLowerCase() === 'done') {
+                await message.delete().catch(() => { });
+                collector.stop('user_finished');
+                return;
             }
 
-            // --- VALIDATION: Check Battle Types ---
-            let invalidBattleTypeFound = false;
+            if (message.attachments.size > 0) {
+                let validFilesFound = false;
 
-            for (const blocks of replaysData) {
-                const battleType = findKey(blocks, 'battleType');
-
-                // If the file has a battleType and it is not the allowed one
-                if (battleType !== undefined && battleType !== ALLOWED_BATTLE_TYPE) {
-                    invalidBattleTypeFound = true;
-                    break; 
-                }
-            }
-
-            if (invalidBattleTypeFound) {
-                return interaction.followUp("❌ **Upload Maneuvers battles only!** Please re-upload your replays.");
-            }
-
-            // --- CALCULATIONS ---
-            let wins = 0;
-            let losses = 0;
-            let totalSeconds = 0;
-            let validTimeMatches = 0;
-  
-            for (const blocks of replaysData) {
-                // CHANGE 1: Look for playerName instead of playerID
-                const playerName = findKey(blocks, 'playerName'); 
-                const vehicles = findKey(blocks, 'vehicles');
-                const winnerTeam = findKey(blocks, 'winnerTeam');
-                const duration = findKey(blocks, 'duration');
-  
-                // Determine Uploader's Team
-                let uploaderTeam = null;
-                if (vehicles && playerName) {
-                    for (const vId in vehicles) {
-                        // CHANGE 2: Match using the string name
-                        if (vehicles[vId].name === playerName) {
-                            uploaderTeam = vehicles[vId].team;
-                            break;
+                for (const [id, attachment] of message.attachments) {
+                    if (attachment.name.endsWith('.wotreplay')) {
+                        validFilesFound = true;
+                        try {
+                            const blocks = await ReplayAnalyzer.parseReplay(attachment.url);
+                            const data = ReplayAnalyzer.extractBattleData(blocks);
+                            sessionResults.push(data);
+                        } catch (error) {
+                            const errorMsg = await message.channel.send(`<@${message.author.id}>, there was an error reading a file!`);
+                            setTimeout(() => errorMsg.delete().catch(() => { }), 5000);
                         }
                     }
                 }
-  
-                // Tally Wins/Losses
-                // (Only count if we successfully found both the winner and the uploader's team)
-                if (winnerTeam !== undefined && uploaderTeam !== null) {
-                    if (winnerTeam === uploaderTeam) {
-                        wins++;
-                    } else if (winnerTeam !== 0) { 
-                        // Excludes draws (0) from the total pool
-                        losses++;
-                    }
-                }
-  
-                // Tally Duration
-                if (duration) {
-                    totalSeconds += duration;
-                    validTimeMatches++;
+
+                // Delete the message only AFTER all files are safely downloaded to avoid breaking the batch
+                if (validFilesFound) {
+                    await message.delete().catch(() => { });
+                    const progressMsg = await message.channel.send(`*🇰🇵 Received files... (Total so far: ${sessionResults.length})*`);
+                    setTimeout(() => progressMsg.delete().catch(() => { }), 5000);
                 }
             }
+        });
 
-            // Math Formats
+        collector.on('end', async (collected, reason) => {
+            await interaction.deleteReply().catch(() => { });
+
+            if (sessionResults.length === 0) {
+                return interaction.followUp("❌ Session ended. No valid `.wotreplay` files were processed.");
+            }
+
+            // Check if any invalid battle types were uploaded
+            if (sessionResults.some(r => !r.isValidType)) {
+                return interaction.followUp("❌ **Upload Maneuvers battles only!** Please re-upload your replays.");
+            }
+
+            // Calculate Totals
+            const wins = sessionResults.filter(r => r.result === 'WIN').length;
+            const losses = sessionResults.filter(r => r.result === 'LOSE').length;
             const totalMatches = wins + losses;
             const winrate = totalMatches > 0 ? ((wins / totalMatches) * 100).toFixed(0) : 0;
+
+            const totalSeconds = sessionResults.reduce((acc, r) => acc + (r.duration || 0), 0);
+            const validTimeMatches = sessionResults.filter(r => r.duration).length;
 
             let avgTimeStr = "00:00";
             if (validTimeMatches > 0) {
@@ -213,23 +311,40 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
             const dateStr = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 
-            // 5. Send Final Output
-            const finalMessage = 
-                `Team - **${teamName}**
-                ${dateStr} -- **${winrate}%** (total count: ${wins} win, ${losses} lose)
-                avg battle time: **${avgTimeStr}**`;
+            // Build the Final Message
+            let finalMessage = `Team - **${teamName}**\n\n`;
 
-            await interaction.followUp(finalMessage);
+            if (isDetailed) {
+                const detailedList = sessionResults.map((r, i) => 
+                    `${i + 1}. [${r.enemyClan}], ${r.mapName}, ${r.result}`
+                ).join('\n');
+
+                finalMessage += `${detailedList}\n\n`;
+            }
+
+            finalMessage += `${dateStr} -- **${winrate}%** (total count: ${wins} win, ${losses} lose)\n`;
+            finalMessage += `avg battle time: **${avgTimeStr}**`;
+
+            // Discord has a 2000 char limit. Simple check:
+            if (finalMessage.length > 2000) {
+                await interaction.followUp(finalMessage.substring(0, 1990) + "...");
+            } else {
+                await interaction.followUp(finalMessage);
+            }
         });
     }
-});
 
-// Optional: Keep-alive for Replit
-const http = require('http');
+    login(token) {
+        this.client.login(token);
+    }
+}
+
+// Keep-alive for environments like Replit
 http.createServer((req, res) => {
     res.write("Bot is running!");
     res.end();
 }).listen(3000);
 
-// Start the bot
-client.login(process.env.DISCORD_TOKEN);
+// Initialize and Start the Bot
+const bot = new WoTBot();
+bot.login(process.env.DISCORD_TOKEN);
